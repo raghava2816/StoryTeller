@@ -274,3 +274,84 @@ Step 4 (**Mobile polish & README**) is complete, and all 4 steps are finished.
 ## 11. User (17:38)
 
 Create an .md file and include all the messages and ur replies in this chat into that file and place all these into a folder named "ai-chats"
+
+
+---
+
+## 12. User (17:53)
+
+Uploading edge-cases.json shows only an "Unknown unit" error for S2015,
+and the rest of the company is hidden. One bad filing must not stop the
+whole file.
+
+Rule:
+- Stop with a full-page error only if the file can't be used at all:
+  empty, invalid JSON, or no filings list.
+- Otherwise, skip or flag just the bad filing, add it to "Problems we
+  found in the data" with its ID and reason, and render everything else.
+
+For S2015: leave FY2020-21 as a gap in the chart and say the unit
+"millions" could not be read. Don't convert it.
+
+Apply the same rule to unknown forms, invalid dates, missing fields and
+reused IDs with different content. Add a test that loads a file with
+each of these and checks that the other years still appear. Tell me
+what caused this before changing the code.
+
+many-filings.json loads correctly, but the timeline is too long to read
+on a phone. Please:
+1. Open only the latest year by default; keep the others collapsed.
+2. Group repeated events, e.g. "11 share allotments, ₹1,10,000 raised",
+   with a tap to see each one.
+3. Don't repeat the accounts figures: the year summary and the
+   "Accounts filed" event say the same thing.
+4. Write "Profit", not "Prof".
+5. Use one year format everywhere (the chart says FY25, the rest says
+   FY24-25).
+6. Use round numbers on the chart's y-axis.
+Change only the UI, not the data function, and keep the tests passing.
+
+---
+
+## 13. Assistant
+
+### What caused this
+
+In `analyzeFilings` (`src/lib/analyzeFilings.js`), per-filing validation happens inside the `for` loop and immediately executes `return makeError(...)` on the first problem it encounters. Whenever `analysis.error` is truthy, `App` renders only the full-page `error-card` and hides `SummaryHeader`, `FinancialsChart`, `Timeline`, and `IssuesList`.
+
+Specifically:
+1. **Unknown unit (`S2015` / `"millions"`):** `normalizeUnit` only recognizes `rupee(s)`, `lakh(s)`, and `crore(s)`. When `!normUnit`, `analyzeFilings` returns `makeError('Unknown unit', ...)`, aborting the whole file instead of skipping `S2015` and pushing an issue to `issues`.
+2. **Other per-filing errors:** The same loop immediately returns `makeError(...)` for non-object entries, missing `id`, unknown `form`, invalid/missing `filed` date, invalid `financial_year`, missing `financial_year` on `Accounts` or `Annual return`, and missing/non-numeric `revenue` or `profit` on `Accounts`.
+3. **Reused IDs with different content:** When `seenById.has(id)` is true, the loop only records `count` and `rawDates` and skips the second entry without comparing its fields against the first, so conflicting content under the same `id` is treated as a normal duplicate.
+
+---
+
+## 14. User (17:55)
+
+Go ahead with this
+
+---
+
+## 15. Assistant
+
+All requested changes have been implemented and verified:
+
+### 1. Per-filing error handling (`src/lib/analyzeFilings.js`)
+- **Full-page errors** are now returned only when the file cannot be used at all (empty input, invalid JSON, non-object root, missing `company`, or missing/empty `filings`).
+- **Bad individual filings** are skipped and logged into `issues` with their `filingId` and reason instead of aborting the file:
+  - Unknown units (e.g., `S2015` with `"millions"`) are skipped without conversion, leaving that FY (e.g. `FY20-21`) as a gap in the chart and reporting that the unit could not be read.
+  - Unknown forms, invalid/missing filing dates, invalid financial years, missing required fields (`Accounts`, `Annual return`, `Share allotment`, `Loan registered`, `Loan repaid`), non-object entries, and missing filing IDs are skipped and added to `issues`.
+  - Reused filing IDs with differing content keep the first filing and log a `reused_id_conflict` issue, while identical duplicate IDs (like `S1081`) continue to be deduplicated as before.
+- **Tests (`src/lib/analyzeFilings.test.js`):** Updated per-filing error assertions to check `issues` instead of `error`, and added a test covering unknown unit (`S2015`), unknown form, invalid date, missing fields, and reused ID with different content in one file while verifying other years still render.
+
+### 2. Mobile Timeline & Chart UI (`src/components/Timeline.jsx`, `src/components/FinancialsChart.jsx`, `src/styles.css`)
+- **Latest year open by default:** Only the latest year starts expanded; all other years start collapsed.
+- **Grouped repeated events:** Multiple events of the same form in a year are grouped (e.g. `"11 share allotments, ₹1,10,000 raised"`) with a tap-to-expand toggle to view each individual filing.
+- **No repeated accounts figures:** Active `Accounts` events in the timeline list display `"Accounts filed"` (or `"Revised accounts filed"`) rather than repeating the revenue/profit figures already shown in the year summary.
+- **Full label:** Changed `"Prof"` to `"Profit"` in the year header.
+- **Consistent FY format:** Updated the chart `XAxis` to use `displayLabel` (`FY24-25`) to match the rest of the UI.
+- **Round Y-axis ticks:** Added `computeRoundYAxis` in `src/components/FinancialsChart.jsx` so the Y-axis uses round integer steps.
+
+### Verification
+- `npx vitest run`: `src/lib/analyzeFilings.test.js` — 20/20 tests passed.
+- `npm run build`: `vite build` succeeded in 2.73s.

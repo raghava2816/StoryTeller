@@ -205,6 +205,15 @@ export function analyzeFilings(rawInput, options = {}) {
   const companyName = data.company.trim();
   const issues = [];
 
+  const isSameFilingContent = (a, b) => {
+    if (a.form !== b.form || a.filedIso !== b.filedIso || a.fy !== b.fy) return false;
+    const ignored = new Set(['filed', 'filedIso', 'parsedDate', 'fy', 'explicitFy', 'unitNormalized']);
+    const keysA = Object.keys(a).filter((k) => !ignored.has(k)).sort();
+    const keysB = Object.keys(b).filter((k) => !ignored.has(k)).sort();
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k, idx) => k === keysB[idx] && JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  };
+
   // 1. Validate each filing & deduplicate by filing id
   const seenById = new Map();
   const dedupedFilings = [];
@@ -212,60 +221,89 @@ export function analyzeFilings(rawInput, options = {}) {
   for (let i = 0; i < data.filings.length; i += 1) {
     const f = data.filings[i];
     if (!f || typeof f !== 'object' || Array.isArray(f)) {
-      return makeError(
-        'Invalid filing entry',
-        `Filing at position ${i + 1} is not a valid object.`
-      );
+      issues.push({
+        type: 'invalid_entry',
+        filingId: `#${i + 1}`,
+        title: `Invalid filing entry (#${i + 1})`,
+        what: `Filing at position ${i + 1} is not a valid object.`,
+        howHandled: 'Skipped this entry and continued processing the rest of the file.',
+      });
+      continue;
     }
 
     if (typeof f.id !== 'string' || !f.id.trim()) {
-      return makeError(
-        'Missing filing ID',
-        `Filing at position ${i + 1} is missing an "id" field.`
-      );
+      issues.push({
+        type: 'missing_id',
+        filingId: `#${i + 1}`,
+        title: `Missing filing ID (#${i + 1})`,
+        what: `Filing at position ${i + 1} is missing a valid "id" field.`,
+        howHandled: 'Skipped this filing and continued processing the rest of the file.',
+      });
+      continue;
     }
     const id = f.id.trim();
 
     if (typeof f.form !== 'string' || !KNOWN_FORMS.has(f.form.trim())) {
-      return makeError(
-        'Unknown filing form',
-        `Filing ${id} has an unknown form "${f.form ?? ''}". Supported forms: ${Array.from(KNOWN_FORMS).join(', ')}.`
-      );
+      issues.push({
+        type: 'unknown_form',
+        filingId: id,
+        title: `Unknown filing form (${id})`,
+        what: `Filing ${id} has an unknown form "${f.form ?? ''}".`,
+        howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+      });
+      continue;
     }
     const form = f.form.trim();
 
     const parsedDate = parseDate(f.filed);
     if (!parsedDate) {
-      return makeError(
-        'Invalid or missing filing date',
-        `Filing ${id} (${form}) has an invalid "filed" date: "${f.filed ?? ''}". Expected YYYY-MM-DD or DD/MM/YYYY.`
-      );
+      issues.push({
+        type: 'invalid_date',
+        filingId: id,
+        title: `Invalid or missing filing date (${id})`,
+        what: `Filing ${id} (${form}) has an invalid or missing "filed" date: "${f.filed ?? ''}".`,
+        howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+      });
+      continue;
     }
 
     let fyInfo = null;
     if (f.financial_year !== null && f.financial_year !== undefined) {
       fyInfo = parseFy(f.financial_year);
       if (!fyInfo) {
-        return makeError(
-          'Invalid financial year',
-          `Filing ${id} (${form}) has an invalid "financial_year": "${f.financial_year}". Expected format like "2023-24".`
-        );
+        issues.push({
+          type: 'invalid_fy',
+          filingId: id,
+          title: `Invalid financial year (${id})`,
+          what: `Filing ${id} (${form}) has an invalid "financial_year": "${f.financial_year}".`,
+          howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+        });
+        continue;
       }
     }
 
     if (form === 'Accounts') {
       if (!fyInfo) {
-        return makeError(
-          'Missing financial year',
-          `Accounts filing ${id} is missing a valid "financial_year".`
-        );
+        issues.push({
+          type: 'missing_fields',
+          filingId: id,
+          title: `Missing financial year (${id})`,
+          what: `Accounts filing ${id} is missing a valid "financial_year".`,
+          howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+        });
+        continue;
       }
       const normUnit = normalizeUnit(f.unit);
       if (!normUnit) {
-        return makeError(
-          'Unknown unit',
-          `Accounts filing ${id} (${fyInfo.displayLabel}) has an unknown unit "${f.unit ?? ''}". Supported units: rupees, lakhs, crores.`
-        );
+        const rawUnit = typeof f.unit === 'string' && f.unit.trim() ? f.unit.trim() : String(f.unit ?? '');
+        issues.push({
+          type: 'unknown_unit',
+          filingId: id,
+          title: `Unknown unit in ${fyInfo.displayLabel} (${id})`,
+          what: `Filing ${id} (${fyInfo.displayLabel}) has unit "${rawUnit}", which could not be read.`,
+          howHandled: `Did not convert it; skipped ${id} and left ${fyInfo.displayLabel} as a gap in the chart.`,
+        });
+        continue;
       }
       if (
         typeof f.revenue !== 'number' ||
@@ -273,18 +311,57 @@ export function analyzeFilings(rawInput, options = {}) {
         typeof f.profit !== 'number' ||
         !Number.isFinite(f.profit)
       ) {
-        return makeError(
-          'Missing financial figures',
-          `Accounts filing ${id} (${fyInfo.displayLabel}) must have numeric "revenue" and "profit" values.`
-        );
+        issues.push({
+          type: 'missing_fields',
+          filingId: id,
+          title: `Missing financial figures (${id})`,
+          what: `Accounts filing ${id} (${fyInfo.displayLabel}) is missing numeric "revenue" or "profit" values.`,
+          howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+        });
+        continue;
       }
     }
 
     if (form === 'Annual return' && !fyInfo) {
-      return makeError(
-        'Missing financial year',
-        `Annual return filing ${id} is missing a valid "financial_year".`
-      );
+      issues.push({
+        type: 'missing_fields',
+        filingId: id,
+        title: `Missing financial year (${id})`,
+        what: `Annual return filing ${id} is missing a valid "financial_year".`,
+        howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+      });
+      continue;
+    }
+
+    if (
+      form === 'Share allotment' &&
+      (typeof f.shares !== 'number' ||
+        !Number.isFinite(f.shares) ||
+        typeof f.raised_inr !== 'number' ||
+        !Number.isFinite(f.raised_inr))
+    ) {
+      issues.push({
+        type: 'missing_fields',
+        filingId: id,
+        title: `Missing share allotment fields (${id})`,
+        what: `Share allotment filing ${id} is missing numeric "shares" or "raised_inr" values.`,
+        howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+      });
+      continue;
+    }
+
+    if (
+      (form === 'Loan registered' || form === 'Loan repaid') &&
+      (typeof f.amount_inr !== 'number' || !Number.isFinite(f.amount_inr))
+    ) {
+      issues.push({
+        type: 'missing_fields',
+        filingId: id,
+        title: `Missing loan amount (${id})`,
+        what: `${form} filing ${id} is missing a numeric "amount_inr" value.`,
+        howHandled: 'Skipped this filing; the rest of the company filings are still shown.',
+      });
+      continue;
     }
 
     const normalized = {
@@ -300,6 +377,16 @@ export function analyzeFilings(rawInput, options = {}) {
 
     if (seenById.has(id)) {
       const existing = seenById.get(id);
+      if (!isSameFilingContent(existing.filing, normalized)) {
+        issues.push({
+          type: 'reused_id_conflict',
+          filingId: id,
+          title: `Reused filing ID with different content (${id})`,
+          what: `Filing ID ${id} was reused for ${normalized.form} (${formatDate(normalized.filedIso)}), which differs from the earlier ${existing.filing.form} (${formatDate(existing.filing.filedIso)}).`,
+          howHandled: `Kept the first filing (${existing.filing.form}) and skipped the conflicting entry.`,
+        });
+        continue;
+      }
       existing.count += 1;
       existing.rawDates.add(f.filed);
       continue;
@@ -510,8 +597,8 @@ export function analyzeFilings(rawInput, options = {}) {
 
   // 6. Build continuous years array (including missing intermediate FYs)
   const allStartYears = filings.map((f) => parseFy(f.fy).startYear);
-  const minStartYear = Math.min(...allStartYears);
-  const maxStartYear = Math.max(...allStartYears);
+  const minStartYear = allStartYears.length > 0 ? Math.min(...allStartYears) : 0;
+  const maxStartYear = allStartYears.length > 0 ? Math.max(...allStartYears) : -1;
 
   const annualReturnsByFy = new Map();
   for (const f of filings) {

@@ -181,24 +181,26 @@ describe('analyzeFilings - bad input and edge cases', () => {
     expect(res.error.title).toBe('Invalid JSON');
   });
 
-  it('handles missing required fields (company, filings, id, filed)', () => {
+  it('returns full-page error only for unusable files (missing company or empty filings)', () => {
     expect(analyzeFilings({ filings: [] }).error.title).toBe('Missing company name');
     expect(analyzeFilings({ company: 'Test Ltd', filings: [] }).error.title).toBe('No filings found');
-    expect(
-      analyzeFilings({
-        company: 'Test Ltd',
-        filings: [{ form: 'Incorporation', filed: '2020-01-01' }],
-      }).error.title
-    ).toBe('Missing filing ID');
-    expect(
-      analyzeFilings({
-        company: 'Test Ltd',
-        filings: [{ id: 'F1', form: 'Incorporation', filed: 'not-a-date' }],
-      }).error.title
-    ).toBe('Invalid or missing filing date');
   });
 
-  it('handles unknown unit and unknown form gracefully', () => {
+  it('flags missing id, invalid date, unknown unit, and unknown form as issues without blocking the file', () => {
+    const missingId = analyzeFilings({
+      company: 'Test Ltd',
+      filings: [{ form: 'Incorporation', filed: '2020-01-01' }],
+    });
+    expect(missingId.error).toBeNull();
+    expect(missingId.issues.some((i) => i.type === 'missing_id')).toBe(true);
+
+    const badDate = analyzeFilings({
+      company: 'Test Ltd',
+      filings: [{ id: 'F1', form: 'Incorporation', filed: 'not-a-date' }],
+    });
+    expect(badDate.error).toBeNull();
+    expect(badDate.issues.some((i) => i.filingId === 'F1' && i.type === 'invalid_date')).toBe(true);
+
     const badUnit = analyzeFilings({
       company: 'Test Ltd',
       filings: [
@@ -213,13 +215,114 @@ describe('analyzeFilings - bad input and edge cases', () => {
         },
       ],
     });
-    expect(badUnit.error.title).toBe('Unknown unit');
+    expect(badUnit.error).toBeNull();
+    expect(badUnit.issues.some((i) => i.filingId === 'F1' && i.type === 'unknown_unit')).toBe(true);
 
     const badForm = analyzeFilings({
       company: 'Test Ltd',
       filings: [{ id: 'F2', form: 'MysteryForm', filed: '2024-10-15' }],
     });
-    expect(badForm.error.title).toBe('Unknown filing form');
+    expect(badForm.error).toBeNull();
+    expect(badForm.issues.some((i) => i.filingId === 'F2' && i.type === 'unknown_form')).toBe(true);
+  });
+
+  it('skips bad filings (unknown unit, unknown form, invalid date, missing fields, reused ID conflict) while keeping other years', () => {
+    const edgeData = {
+      company: 'EdgeCases Pvt Ltd',
+      filings: [
+        {
+          id: 'S2010',
+          form: 'Accounts',
+          filed: '2020-10-15',
+          financial_year: '2019-20',
+          unit: 'crores',
+          revenue: 4.5,
+          profit: 0.4,
+        },
+        {
+          id: 'S2015',
+          form: 'Accounts',
+          filed: '2021-10-15',
+          financial_year: '2020-21',
+          unit: 'millions',
+          revenue: 6,
+          profit: 0.6,
+        },
+        {
+          id: 'S2020',
+          form: 'Accounts',
+          filed: '2022-10-15',
+          financial_year: '2021-22',
+          unit: 'crores',
+          revenue: 7.2,
+          profit: 0.8,
+        },
+        {
+          id: 'BAD-FORM',
+          form: 'UnknownForm',
+          filed: '2021-06-01',
+        },
+        {
+          id: 'BAD-DATE',
+          form: 'Director joined',
+          filed: '2021-99-99',
+          name: 'Asha',
+        },
+        {
+          id: 'BAD-FIELDS',
+          form: 'Accounts',
+          filed: '2022-10-20',
+          financial_year: '2021-22',
+          unit: 'crores',
+          revenue: null,
+          profit: 1,
+        },
+        {
+          id: 'DUP-1',
+          form: 'Director joined',
+          filed: '2021-05-10',
+          name: 'Rohan',
+        },
+        {
+          id: 'DUP-1',
+          form: 'Director left',
+          filed: '2022-03-15',
+          name: 'Rohan',
+        },
+      ],
+    };
+
+    const res = analyzeFilings(edgeData, { now: DEC_2026 });
+    expect(res.error).toBeNull();
+
+    const fy20 = res.years.find((y) => y.fy === '2019-20');
+    const fy21 = res.years.find((y) => y.fy === '2020-21');
+    const fy22 = res.years.find((y) => y.fy === '2021-22');
+
+    expect(fy20.hasAccounts).toBe(true);
+    expect(fy20.revenueCr).toBe(4.5);
+
+    expect(fy21).toBeDefined();
+    expect(fy21.hasAccounts).toBe(false);
+    expect(fy21.revenueCr).toBeNull();
+    expect(fy21.profitCr).toBeNull();
+
+    expect(fy22.hasAccounts).toBe(true);
+    expect(fy22.revenueCr).toBe(7.2);
+
+    const unitIssue = res.issues.find((i) => i.filingId === 'S2015');
+    expect(unitIssue).toBeDefined();
+    expect(unitIssue.what.toLowerCase()).toContain('millions');
+    expect(unitIssue.what.toLowerCase()).toContain('could not be read');
+
+    expect(res.issues.find((i) => i.filingId === 'BAD-FORM')).toBeDefined();
+    expect(res.issues.find((i) => i.filingId === 'BAD-DATE')).toBeDefined();
+    expect(res.issues.find((i) => i.filingId === 'BAD-FIELDS')).toBeDefined();
+    expect(res.issues.find((i) => i.filingId === 'DUP-1' && i.type === 'reused_id_conflict')).toBeDefined();
+
+    // First DUP-1 is kept; conflicting second DUP-1 is skipped
+    expect(res.events.filter((e) => e.id === 'DUP-1')).toHaveLength(1);
+    expect(res.events.find((e) => e.id === 'DUP-1').form).toBe('Director joined');
   });
 
   it('handles very long company and director names without error', () => {

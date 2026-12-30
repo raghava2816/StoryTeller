@@ -52,9 +52,42 @@ function ChartTooltip({ active, payload }) {
   );
 }
 
+function computeRoundYAxis(years) {
+  const values = [0];
+  for (const y of years) {
+    if (y.hasAccounts) {
+      if (typeof y.revenueCr === 'number') values.push(y.revenueCr);
+      if (typeof y.profitCr === 'number') values.push(y.profitCr);
+    }
+  }
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const span = Math.max(maxVal - minVal, 1);
+
+  const rawStep = span / 4;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const residual = rawStep / magnitude;
+
+  let niceFactor = 1;
+  if (residual > 5) niceFactor = 10;
+  else if (residual > 2) niceFactor = 5;
+  else if (residual > 1) niceFactor = 2;
+
+  const step = Math.max(1, niceFactor * magnitude);
+  const start = Math.floor(minVal / step) * step;
+  const end = Math.ceil(maxVal / step) * step;
+
+  const ticks = [];
+  for (let v = start; v <= end + step * 0.001; v += step) {
+    ticks.push(Math.round(v));
+  }
+  return { domain: [ticks[0], ticks[ticks.length - 1]], ticks };
+}
+
 export default function FinancialsChart({ years }) {
   const hasAnyAccounts = years.some((y) => y.hasAccounts);
   const hasGap = years.some((y, idx) => idx > 0 && idx < years.length - 1 && !y.hasAccounts);
+  const { domain: yDomain, ticks: yTicks } = computeRoundYAxis(years);
 
   return (
     <section className="card" aria-labelledby="chart-heading">
@@ -80,13 +113,16 @@ export default function FinancialsChart({ years }) {
             >
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
               <XAxis
-                dataKey="shortLabel"
+                dataKey="displayLabel"
                 tick={{ fontSize: 11, fill: '#475569' }}
                 tickLine={false}
                 interval="preserveStartEnd"
-                minTickGap={18}
+                minTickGap={24}
               />
               <YAxis
+                domain={yDomain}
+                ticks={yTicks}
+                allowDecimals={false}
                 tick={{ fontSize: 11, fill: '#475569' }}
                 tickLine={false}
                 axisLine={false}
